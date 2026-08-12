@@ -6,13 +6,13 @@ import codes.dreaming.discordloom.velocity.utils.FriendlyByteBuf;
 import com.velocitypowered.api.event.Continuation;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.PreLoginEvent;
+import com.velocitypowered.api.event.connection.PostLoginEvent;
 import com.velocitypowered.api.event.permission.PermissionsSetupEvent;
 import com.velocitypowered.api.proxy.LoginPhaseConnection;
 import com.velocitypowered.api.proxy.Player;
 import discord4j.discordjson.json.AuthorizationCodeGrantRequest;
 import discord4j.oauth2.DiscordOAuth2Client;
 import discord4j.rest.RestClient;
-import eu.pb4.banhammer.impl.config.ConfigManager;
 import io.netty.buffer.Unpooled;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Guild;
@@ -25,13 +25,9 @@ import net.luckperms.api.node.types.MetaNode;
 import org.slf4j.Logger;
 import org.spongepowered.configurate.serialize.SerializationException;
 
-import java.util.HashMap;
-import java.util.Objects;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
-import java.util.stream.Collector;
 import java.util.stream.Collectors;
 
 import static codes.dreaming.discordloom.DiscordLoom.MOD_ID;
@@ -42,15 +38,13 @@ public class DiscordLoomVelocityEventHandler {
     private static ConfigHelper config;
     private static JDA jdaApi;
     private static RestClient restClient;
-    private final DiscordLoomVelocity pluginInstance;
     private final HashMap<UUID, CompletableFuture<Void>> playerFutures = new HashMap<>();
 
-    public DiscordLoomVelocityEventHandler(DiscordLoomVelocity pluginInstance, Logger logger, ConfigHelper configHelper, JDA jdaApi, RestClient restClient) {
+    public DiscordLoomVelocityEventHandler(Logger logger, ConfigHelper configHelper, JDA jdaApi, RestClient restClient) {
         DiscordLoomVelocityEventHandler.logger = logger;
         DiscordLoomVelocityEventHandler.config = configHelper;
         DiscordLoomVelocityEventHandler.jdaApi = jdaApi;
         DiscordLoomVelocityEventHandler.restClient = restClient;
-        this.pluginInstance = pluginInstance;
     }
 
     @Subscribe()
@@ -74,15 +68,39 @@ public class DiscordLoomVelocityEventHandler {
                 continuation.resume();
                 return;
             }
-            try {
-                DiscordLoomVelocityEventHandler.config.getCheckForGuildsOnJoin().stream().map(entry -> {
-                    return entry.split(":");
-                }).collect(Collectors.groupingBy(entry -> entry[0], Collectors.mapping(split -> split[1], Collectors.toList()))).forEach((guild, roles) -> {
-                    this.pluginInstance.setRole(player.getUniqueId(), guild, roles);
-                });
-            } catch (SerializationException e) {}
             continuation.resume();
         });
+    }
+
+    @Subscribe
+    public void postLoginEvent(PostLoginEvent event) {
+        Player player = event.getPlayer();
+        var user = LuckPermsProvider.get().getUserManager().getUser(player.getUniqueId());
+
+        if (user == null) {
+            player.disconnect(Component.translatable("text.discordloom.disconnect.luckperms"));
+            return;
+        }
+
+        if (PermissionHelper.hasPermission(user, MOD_ID + ".bypass_vc")) {
+            return;
+        }
+
+        var idNode = user.getNodes(NodeType.META)
+                .stream()
+                .filter(node -> node.getMetaKey().equals(LuckPermsMetadataKey))
+                .findAny();
+
+        try {
+            if (!config.getMandatoryVCChannels().isEmpty()
+                    && (idNode.isEmpty() || !this.isInMandatoryVoiceChannel(idNode.get().getMetaValue()))) {
+                logger.info("Disconnecting player {} after login because they are not in a mandatory voice channel", player.getUniqueId());
+                player.disconnect(Component.translatable("text.discordloom.disconnect.channel.voice"));
+            }
+        } catch (SerializationException e) {
+            logger.warn("Error in post-login Discord validation", e);
+            player.disconnect(Component.text("Error in validation Discord, try again later."));
+        }
     }
 
 
@@ -211,6 +229,78 @@ public class DiscordLoomVelocityEventHandler {
         }
     }
 
+    private void syncNicknames(net.dv8tion.jda.api.entities.User discordUser, User luckPermsUser) throws SerializationException {
+
+        if (PermissionHelper.hasPermission(luckPermsUser, MOD_ID + ".bypassNicknameSync")) {
+            logger.info("User {} has bypass permission for nickname sync", luckPermsUser.getUsername());
+            return;
+        }
+
+        List<String> guildsForSync = config.getGuildsForNicknameSync();
+        if (guildsForSync.isEmpty()) {
+            logger.info("No guilds configured for nickname sync");
+            return;
+        }
+
+        String nicknameKey = config.getNicknameMeta();
+        if (nicknameKey == null || nicknameKey.isEmpty() || nicknameKey.equals("xxxxxxx:xxxxxxxx")) {
+            logger.warn("Nickname meta key not configured");
+            return;
+        }
+
+        var inGameNicknameNode = luckPermsUser
+                .getNodes(NodeType.META)
+                .stream()
+                .filter(node -> node.getMetaKey().equals(nicknameKey))
+                .findFirst()
+                .orElse(null);
+
+        if (inGameNicknameNode == null) {
+            logger.info("No nickname meta node found for user {}", luckPermsUser.getUsername());
+            return;
+        }
+
+        String inGameNickname = inGameNicknameNode.getMetaValue();
+        if (inGameNickname.trim().isEmpty()) {
+            logger.info("Empty in-game nickname for user {}", luckPermsUser.getUsername());
+            return;
+        }
+
+        for (String guildId : guildsForSync) {
+            Guild guild = jdaApi.getGuildById(guildId);
+            if (guild == null) {
+                logger.warn("Guild not found: {}", guildId);
+                continue;
+            }
+
+            var member = guild.retrieveMemberById(discordUser.getId())
+                    .onErrorMap(throwable -> null)
+                    .complete();
+
+            if (member == null) {
+                logger.info("User {} is not a member of guild {}", luckPermsUser.getUsername(), guildId);
+                continue;
+            }
+
+            String newNickname = (inGameNickname + " - " + discordUser.getName()).substring(0, 32);
+            String currentDiscordNickname = member.getNickname();
+            if (newNickname.equals(currentDiscordNickname)) {
+                logger.info("Discord nickname for user {} already matches: {}",
+                        luckPermsUser.getUsername(), newNickname);
+                continue;
+            }
+
+            try {
+                member.modifyNickname(newNickname).queue();
+                logger.info("Updated Discord nickname for user {} to '{}' in guild {}",
+                        luckPermsUser.getUsername(), newNickname, guildId);
+            } catch (Exception e) {
+                logger.warn("Failed to update Discord nickname for user {} in guild {}: {}", 
+                        luckPermsUser.getUsername(), guildId, e.getMessage());
+            }
+        }
+    }
+
     private PreLoginEvent.PreLoginComponentResult validateDiscord(PreLoginEvent event, MetaNode idNode, User user) throws SerializationException {
         var discordUser = jdaApi.retrieveUserById(idNode.getMetaValue()).complete();
         if (discordUser == null) {
@@ -235,24 +325,9 @@ public class DiscordLoomVelocityEventHandler {
            return PreLoginEvent.PreLoginComponentResult.denied(Component.translatable("text.discordloom.disconnect.channel.text"));
         }
         var hasMandatoryVCChannel = config.getMandatoryVCChannels().isEmpty() || (user != null && PermissionHelper.hasPermission(user, MOD_ID + ".bypass_vc"));
-        if (!hasMandatoryVCChannel) {
-            hasMandatoryVCChannel = config.
-                    getMandatoryVCChannels()
-                    .stream()
-                    .anyMatch(mandatoryVCChannel -> {
-                        var voiceChannel = jdaApi.getVoiceChannelById(mandatoryVCChannel);
-                        if (voiceChannel == null)
-                            return false;
-
-                        return voiceChannel.getMembers()
-                                .stream()
-                                .anyMatch(member -> member.getId().equals(discordUser.getId()));
-                    });
-
-            if (!hasMandatoryVCChannel) {
-                logger.info("User {} ({}) joined without being in a mandatory voice channel!", event.getUsername(), event.getUniqueId());
-                return PreLoginEvent.PreLoginComponentResult.denied(Component.translatable("text.discordloom.disconnect.channel.voice"));
-            }
+        if (!hasMandatoryVCChannel && !this.isInMandatoryVoiceChannel(discordUser.getId())) {
+            logger.info("User {} ({}) joined without being in a mandatory voice channel!", event.getUsername(), event.getUniqueId());
+            return PreLoginEvent.PreLoginComponentResult.denied(Component.translatable("text.discordloom.disconnect.channel.voice"));
         }
         // save stuff
         if (user != null) {
@@ -291,8 +366,25 @@ public class DiscordLoomVelocityEventHandler {
                     .saveUser(user);
         }
 
+        try {
+            this.syncNicknames(discordUser, user);
+        } catch (Exception e) {
+            logger.error("Failed to sync nicknames!", e);
+        }
+
         logger.info("User {} ({}) joined with a discordloom.id node! ({})", event.getUsername(), event.getUniqueId(), idNode.getMetaValue());
         return PreLoginEvent.PreLoginComponentResult.allowed();
+    }
+
+    private boolean isInMandatoryVoiceChannel(String discordId) throws SerializationException {
+        return config.getMandatoryVCChannels().isEmpty() || config
+                .getMandatoryVCChannels()
+                .stream()
+                .map(jdaApi::getVoiceChannelById)
+                .filter(Objects::nonNull)
+                .anyMatch(voiceChannel -> voiceChannel.getMembers()
+                        .stream()
+                        .anyMatch(member -> member.getId().equals(discordId)));
     }
 
 }

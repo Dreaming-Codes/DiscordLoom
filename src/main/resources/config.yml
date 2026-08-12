@@ -7,4 +7,5 @@ syncDiscordRolesOnJoin : []
 allowMultipleMinecraftAccountsPerDiscordAccount : false
 mandatoryVCChannels : []
 banDiscordAccount : true
-addDiscordRolesOnJoin: []
+nicknameMeta: "xxxxxxx:xxxxxxxx"
+guildsForNicknameSync: []
